@@ -1,0 +1,191 @@
+name: MT5-RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  mt5-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+
+      - name: Show System Information
+        shell: powershell
+        run: |
+          Write-Host "===== SYSTEM INFO ====="
+          Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory
+          Get-CimInstance Win32_Processor | Select-Object Name
+          Get-PSDrive
+          Write-Host "======================="
+
+      - name: Enable Remote Desktop
+        shell: powershell
+        run: |
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name 'fDenyTSConnections' `
+            -Value 0
+
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+          Restart-Service TermService -Force
+
+          Write-Host "RDP Enabled"
+
+      - name: Create RDP User
+        shell: powershell
+        run: |
+          $username = "RDP"
+          $password = "MT5Runner@2026"
+
+          $securePassword = ConvertTo-SecureString `
+            $password `
+            -AsPlainText `
+            -Force
+
+          if (Get-LocalUser -Name $username -ErrorAction SilentlyContinue) {
+            Remove-LocalUser -Name $username
+          }
+
+          New-LocalUser `
+            -Name $username `
+            -Password $securePassword `
+            -AccountNeverExpires
+
+          Add-LocalGroupMember `
+            -Group "Administrators" `
+            -Member $username
+
+          Add-LocalGroupMember `
+            -Group "Remote Desktop Users" `
+            -Member $username
+
+          echo "RDP_USER=$username" >> $env:GITHUB_ENV
+          echo "RDP_PASS=$password" >> $env:GITHUB_ENV
+
+          Write-Host "RDP User Created"
+
+      - name: Download MT5 Installer
+        shell: powershell
+        run: |
+          $installer = "$env:TEMP\mt5setup.exe"
+
+          Invoke-WebRequest `
+            -Uri "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe" `
+            -OutFile $installer `
+            -UseBasicParsing
+
+          if (!(Test-Path $installer)) {
+            Write-Error "Failed to download MT5 installer"
+            exit 1
+          }
+
+          Write-Host "MT5 installer downloaded"
+
+      - name: Install MT5
+        shell: powershell
+        run: |
+          $installer = "$env:TEMP\mt5setup.exe"
+
+          Start-Process `
+            -FilePath $installer `
+            -ArgumentList "/auto" `
+            -Wait
+
+          Start-Sleep -Seconds 20
+
+          Write-Host "MT5 installation completed"
+
+      - name: Launch MT5
+        shell: powershell
+        run: |
+          $mt5Paths = @(
+            "C:\Program Files\MetaTrader 5\terminal64.exe",
+            "C:\Program Files (x86)\MetaTrader 5\terminal64.exe"
+          )
+
+          $launched = $false
+
+          foreach ($path in $mt5Paths) {
+            if (Test-Path $path) {
+              Start-Process $path
+              Write-Host "MT5 launched from $path"
+              $launched = $true
+              break
+            }
+          }
+
+          if (-not $launched) {
+            Write-Error "MT5 launch failed"
+            exit 1
+          }
+
+      - name: Install Tailscale
+        shell: powershell
+        run: |
+          $installer = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest `
+            -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" `
+            -OutFile $installer
+
+          Start-Process `
+            -FilePath "msiexec.exe" `
+            -ArgumentList "/i `"$installer`" /quiet /norestart" `
+            -Wait
+
+          Write-Host "Tailscale installed"
+
+      - name: Connect Tailscale
+        shell: powershell
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up `
+            --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} `
+            --hostname=mt5-runner-${{ github.run_id }}
+
+          $ip = $null
+
+          for ($i = 0; $i -lt 15; $i++) {
+
+            $ip = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+
+            if ($ip) {
+              break
+            }
+
+            Start-Sleep -Seconds 5
+          }
+
+          if (-not $ip) {
+            Write-Error "Tailscale connection failed"
+            exit 1
+          }
+
+          echo "TS_IP=$ip" >> $env:GITHUB_ENV
+
+          Write-Host "Tailscale Connected"
+
+      - name: Display RDP Details
+        shell: powershell
+        run: |
+          Write-Host "================================="
+          Write-Host "RDP IS READY"
+          Write-Host "================================="
+          Write-Host "IP ADDRESS : $env:TS_IP"
+          Write-Host "USERNAME   : $env:RDP_USER"
+          Write-Host "PASSWORD   : $env:RDP_PASS"
+          Write-Host "PORT       : 3389"
+          Write-Host "================================="
+
+      - name: Keep Runner Alive
+        shell: powershell
+        run: |
+          Write-Host "Keeping runner alive for 6 hours"
+
+          for ($i = 1; $i -le 360; $i++) {
+
+            Write-Host "Runner active minute: $i"
+
+            Start-Sleep -Seconds 60
+          }
